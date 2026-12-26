@@ -1,0 +1,8 @@
+{
+  "name": "thecoldworld-powershell-wslc",
+  "private": true,
+  "description": "Development-only test entry point for TheColdWorld.PowerShell.Wslc; the module has no Node.js dependencies.",
+  "scripts": {
+    "test": "node src/TheColdWorld.PowerShell.Wslc/tests/run-pester.mjs"
+  }
+}

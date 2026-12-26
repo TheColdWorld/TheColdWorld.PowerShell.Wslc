@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "powershell-expert": {
+      "commit": "7cf86bcd7ec906f8140ae770f47331ee12e6f447",
+      "computedHash": "64b88b9cabc7ae0ef9bdc422c5343a834cee45d0b6ac6c282bb3ccd7845e56f7",
+      "skillPath": "powershell-expert/SKILL.md",
+      "source": "ArchitektApx/powershell-expert",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

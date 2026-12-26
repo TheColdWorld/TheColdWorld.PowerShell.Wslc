@@ -1,0 +1,201 @@
+name: Publish
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+      - 'v*.*.*-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  PESTER_VERSION: '5.7.1'
+  PSSCRIPTANALYZER_VERSION: '1.25.0'
+
+jobs:
+  publish:
+    name: Publish PowerShell Gallery and GitHub Release
+    runs-on: windows-2025
+    environment: powershellgallery-publish
+    permissions:
+      contents: write
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Verify PowerShell version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion -lt [version]'7.5') {
+              throw "PowerShell 7.5 or later is required. Current version: $($PSVersionTable.PSVersion)."
+          }
+
+      - name: Validate release tag and module manifest
+        id: release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $tagPattern = '^v(?<core>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-(?<pre>[0-9A-Za-z]+(?:-[0-9A-Za-z]+)*))?$'
+          $tagMatch = [System.Text.RegularExpressions.Regex]::Match($tag, $tagPattern)
+          if (-not $tagMatch.Success) {
+              throw "Tag '$tag' does not match the required release version format."
+          }
+
+          $coreVersion = $tagMatch.Groups['core'].Value
+          $tagPrerelease = $tagMatch.Groups['pre'].Value
+          $effectiveVersion = if ($tagPrerelease) { "$coreVersion-$tagPrerelease" } else { $coreVersion }
+
+          $manifestPath = './src/TheColdWorld.PowerShell.Wslc/TheColdWorld.PowerShell.Wslc.psd1'
+          $manifest = Import-PowerShellDataFile -Path $manifestPath
+          $moduleVersion = [string]$manifest.ModuleVersion
+          $psData = $manifest.PrivateData.PSData
+          $manifestPrerelease = ''
+          if ($null -ne $psData -and $psData.ContainsKey('Prerelease')) {
+              $manifestPrerelease = [string]$psData.Prerelease
+          }
+          if ($moduleVersion -ne $coreVersion) {
+              throw "Tag '$tag' requires ModuleVersion '$coreVersion', but the manifest declares '$moduleVersion'."
+          }
+          if ($manifestPrerelease -ne $tagPrerelease) {
+              throw "Tag '$tag' requires Prerelease '$tagPrerelease', but the manifest declares '$manifestPrerelease'."
+          }
+
+          $isPrerelease = $tagPrerelease.Length -gt 0
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$effectiveVersion" -Encoding utf8
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "prerelease=$($isPrerelease.ToString().ToLowerInvariant())" -Encoding utf8
+          Write-Output "Validated release version '$effectiveVersion'."
+
+      - name: Install PowerShell test modules
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-PSResource -Name Pester -Version $env:PESTER_VERSION -Scope CurrentUser -TrustRepository
+          Install-PSResource -Name PSScriptAnalyzer -Version $env:PSSCRIPTANALYZER_VERSION -Scope CurrentUser -TrustRepository
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          ./src/TheColdWorld.PowerShell.Wslc/tests/Invoke-Tests.ps1 -Path ./src/TheColdWorld.PowerShell.Wslc/tests/Unit
+
+      - name: Validate module package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $modulePath = './src/TheColdWorld.PowerShell.Wslc'
+          $manifestPath = Join-Path -Path $modulePath -ChildPath 'TheColdWorld.PowerShell.Wslc.psd1'
+          $destinationPath = Join-Path -Path $PWD -ChildPath 'dist'
+          New-Item -ItemType Directory -Path $destinationPath -Force | Out-Null
+
+          # Use the manifest path; the directory contains dependencies.psd1, which is not a module manifest.
+          $package = Compress-PSResource -Path $manifestPath -DestinationPath $destinationPath -PassThru
+          if ($null -eq $package -or -not (Test-Path -LiteralPath $package.FullName -PathType Leaf)) {
+              throw 'Compress-PSResource did not produce a package.'
+          }
+
+          $manifest = Import-PowerShellDataFile -Path $manifestPath
+          $version = [string]$manifest.ModuleVersion
+          $psData = $manifest.PrivateData.PSData
+          if ($null -ne $psData -and $psData.ContainsKey('Prerelease') -and -not [string]::IsNullOrEmpty([string]$psData.Prerelease)) {
+              $version = "$version-$($psData.Prerelease)"
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($package.FullName)
+          try {
+              $entryNames = @($archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+              $requiredEntries = @(
+                  'TheColdWorld.PowerShell.Wslc.psd1'
+                  'TheColdWorld.PowerShell.Wslc.psm1'
+                  'dependencies.psd1'
+                  'en-US/TheColdWorld.PowerShell.Wslc-help.xml'
+                  'zh-CN/TheColdWorld.PowerShell.Wslc-help.xml'
+                  'tests/Invoke-Tests.ps1'
+              )
+              foreach ($required in $requiredEntries) {
+                  if ($entryNames -notcontains $required) {
+                      throw "The module package is missing '$required'."
+                  }
+              }
+              foreach ($entryName in $entryNames) {
+                  foreach ($prefix in @('.git/', '.agents/', 'help/', 'wiki/', 'dist/')) {
+                      if ($entryName.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                          throw "The module package contains unexpected entry '$entryName'."
+                      }
+                  }
+              }
+
+              $nuspecEntry = $archive.Entries | Where-Object { $_.FullName -notmatch '/' -and $_.FullName -like '*.nuspec' } | Select-Object -First 1
+              if ($null -eq $nuspecEntry) {
+                  throw 'The module package does not contain a nuspec file.'
+              }
+              $reader = [System.IO.StreamReader]::new($nuspecEntry.Open())
+              try {
+                  $document = [System.Xml.XmlDocument]::new()
+                  $document.LoadXml($reader.ReadToEnd())
+              }
+              finally {
+                  $reader.Dispose()
+              }
+              $versionNode = $document.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='version']")
+              if ($null -eq $versionNode -or $versionNode.InnerText -ne $version) {
+                  throw "The module package version does not match manifest version '$version'."
+              }
+          }
+          finally {
+              $archive.Dispose()
+          }
+
+          $hash = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumPath = "$($package.FullName).sha256"
+          "$hash  $($package.Name)" | Set-Content -LiteralPath $checksumPath -Encoding ascii
+
+      - name: Publish to PowerShell Gallery
+        shell: pwsh
+        env:
+          POWERSHELLGALLERY_KEY: ${{ secrets.POWERSHELLGALLERY_KEY }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = Get-ChildItem -Path './dist' -Filter '*.nupkg' -File | Select-Object -First 1
+          if ($null -eq $package) {
+              throw 'No module package was found under dist/.'
+          }
+
+          $existing = @(Find-PSResource -Name 'TheColdWorld.PowerShell.Wslc' -Repository PSGallery -Prerelease -ErrorAction SilentlyContinue)
+          $alreadyPublished = $false
+          foreach ($resource in $existing) {
+              $resourceVersion = [string]$resource.Version
+              if ($null -ne $resource.PSObject.Properties['Prerelease'] -and -not [string]::IsNullOrEmpty([string]$resource.Prerelease)) {
+                  $resourceVersion = "$resourceVersion-$($resource.Prerelease)"
+              }
+              if ($resourceVersion -eq $env:RELEASE_VERSION) {
+                  $alreadyPublished = $true
+                  break
+              }
+          }
+
+          if ($alreadyPublished) {
+              Write-Output "PowerShell Gallery already contains version $env:RELEASE_VERSION. Skipping publish."
+          }
+          else {
+              Publish-PSResource -NupkgPath $package.FullName -Repository PSGallery -ApiKey $env:POWERSHELLGALLERY_KEY
+              Write-Output "Published version $env:RELEASE_VERSION to PowerShell Gallery."
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/*.nupkg
+            dist/*.sha256
+          fail_on_unmatched_files: true
+          prerelease: ${{ steps.release.outputs.prerelease }}
+          generate_release_notes: true

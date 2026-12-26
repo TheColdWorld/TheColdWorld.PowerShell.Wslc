@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - '**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PESTER_VERSION: '5.7.1'
+  PSSCRIPTANALYZER_VERSION: '1.25.0'
+
+jobs:
+  ci:
+    name: Windows PowerShell CI
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Verify PowerShell version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion -lt [version]'7.5') {
+              throw "PowerShell 7.5 or later is required. Current version: $($PSVersionTable.PSVersion)."
+          }
+
+      - name: Cache PowerShell modules
+        id: module-cache
+        uses: actions/cache@v5
+        with:
+          path: ~\Documents\PowerShell\Modules
+          key: ${{ runner.os }}-powershell-modules-${{ env.PESTER_VERSION }}-${{ env.PSSCRIPTANALYZER_VERSION }}
+
+      - name: Install PowerShell test modules
+        if: steps.module-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-PSResource -Name Pester -Version $env:PESTER_VERSION -Scope CurrentUser -TrustRepository
+          Install-PSResource -Name PSScriptAnalyzer -Version $env:PSSCRIPTANALYZER_VERSION -Scope CurrentUser -TrustRepository
+
+      - name: Install WSL container support
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wslDirectory = Join-Path -Path $env:ProgramFiles -ChildPath 'WSL'
+          $wslcPath = Join-Path -Path $wslDirectory -ChildPath 'wslc.exe'
+          if (-not (Test-Path -LiteralPath $wslcPath -PathType Leaf)) {
+              wsl --update --pre-release
+              if ($LASTEXITCODE -ne 0) {
+                  throw "wsl --update --pre-release failed with exit code $LASTEXITCODE."
+              }
+          }
+          if (-not (Test-Path -LiteralPath $wslcPath -PathType Leaf)) {
+              throw "wslc.exe was not found at '$wslcPath' after updating WSL."
+          }
+          $wslDirectory | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = "$wslDirectory;$env:PATH"
+          if ($null -eq (Get-Command -Name 'wslc.exe' -ErrorAction SilentlyContinue)) {
+              throw 'wslc.exe is still not available on PATH.'
+          }
+
+      - name: Run unit and integration tests
+        shell: pwsh
+        run: |
+          $testPaths = @(
+              './src/TheColdWorld.PowerShell.Wslc/tests/Unit'
+              './src/TheColdWorld.PowerShell.Wslc/tests/Integration'
+          )
+          ./src/TheColdWorld.PowerShell.Wslc/tests/Invoke-Tests.ps1 -Path $testPaths
+
+      - name: Validate module package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $modulePath = './src/TheColdWorld.PowerShell.Wslc'
+          $manifestPath = Join-Path -Path $modulePath -ChildPath 'TheColdWorld.PowerShell.Wslc.psd1'
+          $destinationPath = Join-Path -Path $PWD -ChildPath 'dist'
+          New-Item -ItemType Directory -Path $destinationPath -Force | Out-Null
+
+          # Use the manifest path; the directory contains dependencies.psd1, which is not a module manifest.
+          $package = Compress-PSResource -Path $manifestPath -DestinationPath $destinationPath -PassThru
+          if ($null -eq $package -or -not (Test-Path -LiteralPath $package.FullName -PathType Leaf)) {
+              throw 'Compress-PSResource did not produce a package.'
+          }
+
+          $manifest = Import-PowerShellDataFile -Path $manifestPath
+          $version = [string]$manifest.ModuleVersion
+          $psData = $manifest.PrivateData.PSData
+          if ($null -ne $psData -and $psData.ContainsKey('Prerelease') -and -not [string]::IsNullOrEmpty([string]$psData.Prerelease)) {
+              $version = "$version-$($psData.Prerelease)"
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($package.FullName)
+          try {
+              $entryNames = @($archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+              $requiredEntries = @(
+                  'TheColdWorld.PowerShell.Wslc.psd1'
+                  'TheColdWorld.PowerShell.Wslc.psm1'
+                  'dependencies.psd1'
+                  'en-US/TheColdWorld.PowerShell.Wslc-help.xml'
+                  'zh-CN/TheColdWorld.PowerShell.Wslc-help.xml'
+                  'tests/Invoke-Tests.ps1'
+              )
+              foreach ($required in $requiredEntries) {
+                  if ($entryNames -notcontains $required) {
+                      throw "The module package is missing '$required'."
+                  }
+              }
+              foreach ($entryName in $entryNames) {
+                  foreach ($prefix in @('.git/', '.agents/', 'help/', 'wiki/', 'dist/')) {
+                      if ($entryName.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                          throw "The module package contains unexpected entry '$entryName'."
+                      }
+                  }
+              }
+
+              $nuspecEntry = $archive.Entries | Where-Object { $_.FullName -notmatch '/' -and $_.FullName -like '*.nuspec' } | Select-Object -First 1
+              if ($null -eq $nuspecEntry) {
+                  throw 'The module package does not contain a nuspec file.'
+              }
+              $reader = [System.IO.StreamReader]::new($nuspecEntry.Open())
+              try {
+                  $document = [System.Xml.XmlDocument]::new()
+                  $document.LoadXml($reader.ReadToEnd())
+              }
+              finally {
+                  $reader.Dispose()
+              }
+              $versionNode = $document.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='version']")
+              if ($null -eq $versionNode -or $versionNode.InnerText -ne $version) {
+                  throw "The module package version does not match manifest version '$version'."
+              }
+          }
+          finally {
+              $archive.Dispose()
+          }
+
+          $hash = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumPath = "$($package.FullName).sha256"
+          "$hash  $($package.Name)" | Set-Content -LiteralPath $checksumPath -Encoding ascii
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: TheColdWorld.PowerShell.Wslc-package
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
